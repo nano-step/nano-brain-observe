@@ -83,6 +83,9 @@ func scanCalls(dir string, f recordFilter) ([]record.Record, error) {
 		}
 		fh.Close()
 	}
+	// File order is almost chronological, but rotation boundaries and clock
+	// skew can interleave rows; sorting guarantees -limit keeps the newest.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out, nil
 }
 
@@ -258,18 +261,23 @@ func runShow(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "%s\n", b)
-	// The response is itself a JSON string holding JSON; decode both layers.
+	// The response may be a JSON string holding JSON (nested encoding) or
+	// plain JSON; decode whichever form it takes and pretty-print it.
 	if rec.Response != "" {
+		payload := rec.Response
 		var inner string
 		if json.Unmarshal([]byte(rec.Response), &inner) == nil && inner != "" {
-			var pretty any
-			if json.Unmarshal([]byte(inner), &pretty) == nil {
-				if pb, err := json.MarshalIndent(pretty, "", "  "); err == nil {
-					fmt.Fprintf(out, "\nresponse (decoded):\n%s\n", pb)
-					return nil
-				}
+			payload = inner
+		}
+		var pretty any
+		if json.Unmarshal([]byte(payload), &pretty) == nil {
+			if pb, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				fmt.Fprintf(out, "\nresponse (decoded):\n%s\n", pb)
+				return nil
 			}
-			fmt.Fprintf(out, "\nresponse (decoded string):\n%s\n", inner)
+		}
+		if payload != rec.Response {
+			fmt.Fprintf(out, "\nresponse (decoded string):\n%s\n", payload)
 		}
 	}
 	return nil
@@ -306,15 +314,19 @@ func runTail(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Seed the dedupe counts from every matching row, not just the displayed
+	// tail — otherwise the first follow pass replays all older rows.
+	printed := make(map[time.Time]int)
+	for _, rec := range recs {
+		printed[rec.Time]++
+	}
 	if *n > 0 && len(recs) > *n {
 		recs = recs[len(recs)-*n:]
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TIME\tCLIENT\tTOOL\tSTATUS\tMS\tRESULTS\tARGS")
-	printed := make(map[time.Time]int)
 	for _, rec := range recs {
 		printCallRow(tw, rec)
-		printed[rec.Time]++
 	}
 	tw.Flush()
 	if !*follow {

@@ -46,12 +46,14 @@ type summary struct {
 	files, records, malformed int
 	tools, clients            map[string]*counts
 	handshakes                map[string]int // non-tool MCP methods per client (issue #10)
+	clientFilter              string         // scopes bypass warnings when -client is given
+	unfilteredClientCalls     map[string]int // all tool calls per client, for the bypass warning
 }
 
 // summarize reads every calls-*.jsonl in dir and aggregates the mcp_tool
 // records at or after since. Malformed lines are counted, not reported.
 func summarize(dir string, since time.Time, filt recordFilter) (summary, error) {
-	s := summary{tools: map[string]*counts{}, clients: map[string]*counts{}, handshakes: map[string]int{}}
+	s := summary{tools: map[string]*counts{}, clients: map[string]*counts{}, handshakes: map[string]int{}, unfilteredClientCalls: map[string]int{}}
 	paths, err := filepath.Glob(filepath.Join(dir, "calls-*.jsonl"))
 	if err != nil {
 		return s, err
@@ -87,10 +89,17 @@ func (s *summary) scan(r io.Reader, since time.Time, f recordFilter) error {
 					}
 					s.handshakes[key]++
 				}
-				if rec.Kind == record.KindMCPTool && f.match(rec) {
-					s.records++
-					add(s.tools, rec.Tool, rec)
-					add(s.clients, rec.Client, rec)
+				if rec.Kind == record.KindMCPTool {
+					key := rec.Client
+					if key == "" {
+						key = "(unknown)"
+					}
+					s.unfilteredClientCalls[key]++
+					if f.match(rec) {
+						s.records++
+						add(s.tools, rec.Tool, rec)
+						add(s.clients, rec.Client, rec)
+					}
 				}
 			}
 		}
@@ -170,7 +179,12 @@ func (s summary) print(w io.Writer, window string) {
 	// its MCP URL pointed at the upstream directly, bypassing the proxy
 	// (issue #10): observe sees only its handshakes or nothing at all.
 	for _, client := range sortedClients(s.handshakes) {
-		if s.clients[client] == nil || s.clients[client].calls == 0 {
+		if s.clientFilter != "" && !strings.Contains(client, s.clientFilter) {
+			continue
+		}
+		// Compare against unfiltered counts: a client whose rows the user's
+		// filters excluded is still an active client, not a bypasser.
+		if s.unfilteredClientCalls[client] == 0 {
 			fmt.Fprintf(w, "WARNING: client %q connected (%d handshake records) but made no tool calls in this window — is its MCP URL pointing at the upstream instead of the proxy?\n",
 				safe(client), s.handshakes[client])
 		}
@@ -209,6 +223,9 @@ func runStats(args []string, out io.Writer) error {
 	}
 	f.since = time.Now().Add(-window)
 	s, err := summarize(dir, time.Now().Add(-window), f)
+	if err == nil {
+		s.clientFilter = f.client
+	}
 	if err != nil {
 		return err
 	}
