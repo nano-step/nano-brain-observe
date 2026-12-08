@@ -65,12 +65,18 @@ go build -o nano-brain-observe ./cmd/nano-brain-observe
    listener is reachable; only add `--unsafe-expose-lan` if a non-loopback
    bind is needed.
 
-3. Restart the agent session, use nano-brain as usual, then look at the log:
+3. Restart the agent session, use nano-brain as usual, then look at the calls:
 
    ```sh
-   jq -r 'select(.kind=="mcp_tool") | [.ts, .client, .tool, .status, .latency_ms] | @tsv' \
-     ~/.nano-brain-observe/logs/calls-*.jsonl
+   nano-brain-observe calls -since 2h
    ```
+
+   `calls` supports `-tool`, `-client`, `-workspace`, `-status ok|empty|error`,
+   `-grep`, `-limit` and `-json`; `nano-brain-observe show <ts>` prints one full
+   record with its response decoded, and `nano-brain-observe tail -f` follows a
+   live session. `nano-brain-observe stats` aggregates per tool/client and warns
+   when a client handshakes but never calls a tool — the tell-tale of an MCP URL
+   pointed at the upstream instead of the proxy.
 
 To keep the proxy running across logins on macOS, see the launchd example in
 [docs/AGENTS-SETUP.md](docs/AGENTS-SETUP.md#optional-run-at-login-on-macos).
