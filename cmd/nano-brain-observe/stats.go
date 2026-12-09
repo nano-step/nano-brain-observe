@@ -45,12 +45,15 @@ type counts struct {
 type summary struct {
 	files, records, malformed int
 	tools, clients            map[string]*counts
+	handshakes                map[string]int // non-tool MCP methods per client (issue #10)
+	clientFilter              string         // scopes bypass warnings when -client is given
+	unfilteredClientCalls     map[string]int // all tool calls per client, for the bypass warning
 }
 
 // summarize reads every calls-*.jsonl in dir and aggregates the mcp_tool
 // records at or after since. Malformed lines are counted, not reported.
-func summarize(dir string, since time.Time) (summary, error) {
-	s := summary{tools: map[string]*counts{}, clients: map[string]*counts{}}
+func summarize(dir string, since time.Time, filt recordFilter) (summary, error) {
+	s := summary{tools: map[string]*counts{}, clients: map[string]*counts{}, handshakes: map[string]int{}, unfilteredClientCalls: map[string]int{}}
 	paths, err := filepath.Glob(filepath.Join(dir, "calls-*.jsonl"))
 	if err != nil {
 		return s, err
@@ -61,7 +64,7 @@ func summarize(dir string, since time.Time) (summary, error) {
 			return s, err
 		}
 		s.files++
-		err = s.scan(f, since)
+		err = s.scan(f, since, filt)
 		f.Close()
 		if err != nil {
 			return s, fmt.Errorf("read %s: %w", p, err)
@@ -70,7 +73,7 @@ func summarize(dir string, since time.Time) (summary, error) {
 	return s, nil
 }
 
-func (s *summary) scan(r io.Reader, since time.Time) error {
+func (s *summary) scan(r io.Reader, since time.Time, f recordFilter) error {
 	br := bufio.NewReader(r)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -78,10 +81,26 @@ func (s *summary) scan(r io.Reader, since time.Time) error {
 			var rec record.Record
 			if json.Unmarshal(line, &rec) != nil {
 				s.malformed++
-			} else if rec.Kind == record.KindMCPTool && !rec.Time.Before(since) {
-				s.records++
-				add(s.tools, rec.Tool, rec)
-				add(s.clients, rec.Client, rec)
+			} else if !rec.Time.Before(since) {
+				if rec.Kind == record.KindMCP {
+					key := rec.Client
+					if key == "" {
+						key = "(unknown)"
+					}
+					s.handshakes[key]++
+				}
+				if rec.Kind == record.KindMCPTool {
+					key := rec.Client
+					if key == "" {
+						key = "(unknown)"
+					}
+					s.unfilteredClientCalls[key]++
+					if f.match(rec) {
+						s.records++
+						add(s.tools, rec.Tool, rec)
+						add(s.clients, rec.Client, rec)
+					}
+				}
 			}
 		}
 		if err == io.EOF {
@@ -155,6 +174,30 @@ func (s summary) print(w io.Writer, window string) {
 		fmt.Fprintf(tw, "%s\t%d\t%d\n", safe(k), s.clients[k].calls, s.clients[k].errors)
 	}
 	tw.Flush()
+
+	// A client that handshakes but never calls a tool almost certainly has
+	// its MCP URL pointed at the upstream directly, bypassing the proxy
+	// (issue #10): observe sees only its handshakes or nothing at all.
+	for _, client := range sortedClients(s.handshakes) {
+		if s.clientFilter != "" && !strings.Contains(client, s.clientFilter) {
+			continue
+		}
+		// Compare against unfiltered counts: a client whose rows the user's
+		// filters excluded is still an active client, not a bypasser.
+		if s.unfilteredClientCalls[client] == 0 {
+			fmt.Fprintf(w, "WARNING: client %q connected (%d handshake records) but made no tool calls in this window — is its MCP URL pointing at the upstream instead of the proxy?\n",
+				safe(client), s.handshakes[client])
+		}
+	}
+}
+
+func sortedClients(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // runStats implements the "stats" subcommand.
@@ -162,6 +205,8 @@ func runStats(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	dirFlag := fs.String("dir", envOr("NANO_BRAIN_OBSERVE_DIR", defaultDir), "directory of the JSONL call logs")
 	sinceFlag := fs.String("since", "7d", "window: a Go duration or days such as 7d")
+	var f recordFilter
+	addFilterFlags(fs, &f)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -176,7 +221,11 @@ func runStats(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	s, err := summarize(dir, time.Now().Add(-window))
+	f.since = time.Now().Add(-window)
+	s, err := summarize(dir, time.Now().Add(-window), f)
+	if err == nil {
+		s.clientFilter = f.client
+	}
 	if err != nil {
 		return err
 	}

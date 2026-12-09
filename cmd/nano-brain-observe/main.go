@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -40,8 +41,32 @@ func envOr(key, fallback string) string {
 }
 
 func run() error {
-	if len(os.Args) > 1 && os.Args[1] == "stats" {
-		return runStats(os.Args[2:], os.Stdout)
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "stats":
+			return runStats(os.Args[2:], os.Stdout)
+		case "calls":
+			return runCalls(os.Args[2:], os.Stdout)
+		case "show":
+			return runShow(os.Args[2:], os.Stdout)
+		case "tail":
+			return runTail(os.Args[2:], os.Stdout)
+		case "help", "-h", "--help":
+			printUsage(os.Stdout)
+			return nil
+		case "serve":
+			// Explicit proxy mode; fall through with the subcommand stripped.
+			os.Args = append(os.Args[:1], os.Args[2:]...)
+		default:
+			// Flag-first invocations (-listen, -version, …) stay proxy mode
+			// for compatibility; anything else is a usage error — it must
+			// never fall through to binding the proxy port (issue #10).
+			if !strings.HasPrefix(os.Args[1], "-") {
+				fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", os.Args[1])
+				printUsage(os.Stderr)
+				os.Exit(2)
+			}
+		}
 	}
 	maxDefault, err := strconv.Atoi(envOr("NANO_BRAIN_OBSERVE_MAX_RESPONSE_BYTES", "262144"))
 	if err != nil {
@@ -190,4 +215,18 @@ func sameEndpoint(listen string, upstream *url.URL) (bool, error) {
 	}
 	local := l.IP == nil || l.IP.IsUnspecified() || l.IP.IsLoopback()
 	return l.IP.Equal(u.IP) || local && u.IP.IsLoopback(), nil
+}
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage: nano-brain-observe <command> [flags]
+
+Commands:
+  serve            Start the logging reverse proxy (default when no command is given)
+  calls            One row per tool call            [-since 24h] [-tool X] [-client X] [-workspace X] [-status ok|empty|error] [-grep txt] [-limit 50] [-json]
+  show <ts>        Full record with decoded response
+  tail             Most recent rows                 [-f to follow] [-n 20] [same filters as calls]
+  stats            Per-tool and per-client aggregates [-since 7d] [-tool/-client/-workspace filters]
+  help             Show this help
+
+Proxy flags (serve or no command): -listen -upstream -dir -allowed-hosts -unsafe-expose-lan -max-response-bytes -version
+`)
 }
